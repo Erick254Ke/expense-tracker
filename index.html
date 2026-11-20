@@ -480,10 +480,11 @@ UCE9Q9DAVM Confirmed. Ksh40.00 paid to BRILLIANT UNITED BARAKA SHOP via Kopo Kop
     <strong>Other banks:</strong> Use the manual entry form above.
   </div>
   <div style="margin-top:16px; display:flex; flex-direction:column; gap:10px;">
-    <div style="display:flex; gap:10px;">
-      <button class="btn-ghost" style="margin-top:0;" onclick="exportBackup()"><span class="material-symbols-outlined" style="font-size:16px;vertical-align:middle;margin-right:4px">save</span> Backup Data</button>
-      <button class="btn-ghost" style="margin-top:0;" onclick="document.getElementById('import-file').click()"><span class="material-symbols-outlined" style="font-size:16px;vertical-align:middle;margin-right:4px">folder_open</span> Restore Backup</button>
-      <input type="file" id="import-file" style="display:none" accept=".json" onchange="importBackup(event)">
+    <div style="display:flex; gap:10px; flex-wrap:wrap;">
+      <button class="btn-ghost" style="margin-top:0; flex:1; min-width:130px;" onclick="exportBackup()"><span class="material-symbols-outlined" style="font-size:16px;vertical-align:middle;margin-right:4px">save</span> Backup Data</button>
+      <button class="btn-ghost" style="margin-top:0; flex:1; min-width:130px;" onclick="document.getElementById('import-file').click()"><span class="material-symbols-outlined" style="font-size:16px;vertical-align:middle;margin-right:4px">folder_open</span> Restore File</button>
+      <button class="btn-ghost" style="margin-top:0; flex:1; min-width:130px;" onclick="openPasteBackupModal()"><span class="material-symbols-outlined" style="font-size:16px;vertical-align:middle;margin-right:4px">content_paste</span> Paste Backup</button>
+      <input type="file" id="import-file" style="display:none" accept=".json,application/json,text/plain,*/*" onchange="importBackup(event)">
     </div>
     <div style="display:flex; gap:10px;">
       <button class="btn-success" style="margin-top:0;" onclick="exportCSV()"><span class="material-symbols-outlined" style="font-size:16px;vertical-align:middle;margin-right:4px">download</span> Export CSV</button>
@@ -829,6 +830,17 @@ UCE9Q9DAVM Confirmed. Ksh40.00 paid to BRILLIANT UNITED BARAKA SHOP via Kopo Kop
     </div>
 
     <button class="modal-cancel" onclick="document.getElementById('settings-modal').classList.remove('open')">Done</button>
+  </div>
+</div>
+
+<!-- Paste Backup Modal -->
+<div class="modal-overlay" id="paste-backup-modal" onclick="if(event.target===this)closePasteBackupModal()">
+  <div class="modal">
+    <div class="modal-title">Paste Backup Data</div>
+    <div class="modal-sub">Android file pickers can crash due to OS memory restrictions. If that happens, open your backup JSON in a file viewer or notes app, copy all text, and paste it here:</div>
+    <textarea id="paste-backup-input" placeholder="Paste your backup JSON content here..." style="width:100%; height:160px; background:var(--surface-lowest); border:1px solid var(--outline-variant); border-radius:var(--radius-md); color:var(--text-primary); font-family:monospace; font-size:12px; padding:12px; box-sizing:border-box; resize:vertical;"></textarea>
+    <button class="btn-primary" onclick="restoreFromPastedText()" style="margin-top:14px">Restore from Pasted Data</button>
+    <button class="modal-cancel" onclick="closePasteBackupModal()" style="margin-top:10px">Cancel</button>
   </div>
 </div>
 
@@ -2737,63 +2749,98 @@ function exportBackup() {
   showResult('Backup file saved to your device. Keep it safe!');
 }
 
-function importBackup(e) {
-  const file = e.target.files[0];
+async function processBackupData(data) {
+  if (!data || !data.transactions) {
+    showError('Invalid backup file format.');
+    return;
+  }
+  if (!confirm('This will replace ALL your current data with the backup. Proceed?')) {
+    return;
+  }
+
+  // Clear localStorage app keys
+  try {
+    [CATS_KEY, RULES_KEY, BUDGETS_KEY, SCHEMA_VERSION_KEY,
+     'ke_settings', 'ke_tabs', 'ke_filters'].forEach(k => localStorage.removeItem(k));
+  } catch(ignored) {}
+
+  // Clear IndexedDB large-data keys
+  await idbDeleteKeys([TX_KEY, RAW_KEY]);
+
+  transactions = data.transactions || [];
+  rawSnippets = data.rawSnippets || {};
+  CATS = data.CATS || [];
+  if (!CATS.find(c=>c.name==='Uncategorised')) CATS.push({name:'Uncategorised',color:'#92400e',bg:'#fef3c7',bar:'#f59e0b'});
+  nameRules = data.nameRules || {};
+  budgets = migrateFlatBudgets(data.budgets || {});
+  if (data.tabOrder) tabOrder = sanitizeTabOrder(data.tabOrder);
+  if (data.filterOrder) safeStore('ke_filters', data.filterOrder);
+  
+  try {
+    // Write large data to IndexedDB (not localStorage)
+    await idbSet(TX_KEY, transactions);
+    await idbSet(RAW_KEY, rawSnippets);
+    // Write small data to localStorage
+    saveCats(); saveRules(); safeStore(BUDGETS_KEY, budgets);
+    if(data.tabOrder) safeStore('ke_tabs', tabOrder);
+  } catch(storeErr) {
+    showError('Error saving restored data: ' + (storeErr.message || storeErr));
+    return;
+  }
+  
+  migrateSchema();
+  rebuildCatMap(); renderAll();
+  showResult('Data restored successfully!');
+}
+
+async function importBackup(e) {
+  const file = e.target.files && e.target.files[0];
   if (!file) return;
-  const reader = new FileReader();
-  reader.onload = async function(evt) {
-    try {
-      const data = JSON.parse(evt.target.result);
-      // Free the raw string from memory immediately
-      evt.target.result = null;
-
-      if (data && data.transactions) {
-        if (!confirm('This will replace ALL your current data with the backup. Proceed?')) {
-           e.target.value = ''; return;
-        }
-
-        // Clear localStorage app keys
-        try {
-          [CATS_KEY, RULES_KEY, BUDGETS_KEY, SCHEMA_VERSION_KEY,
-           'ke_settings', 'ke_tabs', 'ke_filters'].forEach(k => localStorage.removeItem(k));
-        } catch(ignored) {}
-
-        // Clear IndexedDB large-data keys
-        await idbDeleteKeys([TX_KEY, RAW_KEY]);
-
-        transactions = data.transactions || [];
-        rawSnippets = data.rawSnippets || {};
-        CATS = data.CATS || [];
-        if (!CATS.find(c=>c.name==='Uncategorised')) CATS.push({name:'Uncategorised',color:'#92400e',bg:'#fef3c7',bar:'#f59e0b'});
-        nameRules = data.nameRules || {};
-        budgets = migrateFlatBudgets(data.budgets || {});
-        if (data.tabOrder) tabOrder = sanitizeTabOrder(data.tabOrder);
-        if (data.filterOrder) safeStore('ke_filters', data.filterOrder);
-        
-        try {
-          // Write large data to IndexedDB (not localStorage)
-          await idbSet(TX_KEY, transactions);
-          await idbSet(RAW_KEY, rawSnippets);
-          // Write small data to localStorage
-          saveCats(); saveRules(); safeStore(BUDGETS_KEY, budgets);
-          if(data.tabOrder) safeStore('ke_tabs', tabOrder);
-        } catch(storeErr) {
-          showError('Error saving restored data: ' + (storeErr.message || storeErr));
-          return;
-        }
-        
-        migrateSchema();
-        rebuildCatMap(); renderAll();
-        showResult('Data restored successfully!');
-      } else {
-        showError('Invalid backup file format.');
-      }
-    } catch(err) {
-      showError('Error reading backup file: ' + (err.message || err));
+  try {
+    let text;
+    if (typeof file.text === 'function') {
+      text = await file.text();
+    } else {
+      text = await new Promise((resolve, reject) => {
+        const r = new FileReader();
+        r.onload = () => resolve(r.result);
+        r.onerror = reject;
+        r.readAsText(file);
+      });
     }
-  };
-  reader.readAsText(file);
-  e.target.value = '';
+    const data = JSON.parse(text);
+    text = null;
+    await processBackupData(data);
+  } catch(err) {
+    showError('Error reading backup file: ' + (err.message || err));
+  } finally {
+    e.target.value = '';
+  }
+}
+
+function openPasteBackupModal() {
+  document.getElementById('paste-backup-input').value = '';
+  document.getElementById('paste-backup-modal').classList.add('open');
+}
+
+function closePasteBackupModal() {
+  document.getElementById('paste-backup-input').value = '';
+  document.getElementById('paste-backup-modal').classList.remove('open');
+}
+
+async function restoreFromPastedText() {
+  const raw = document.getElementById('paste-backup-input').value.trim();
+  if (!raw) {
+    showError('Please paste your backup JSON first.');
+    return;
+  }
+  try {
+    const data = JSON.parse(raw);
+    closePasteBackupModal();
+    await processBackupData(data);
+  } catch(err) {
+    showError('Invalid JSON format: ' + (err.message || err));
+  }
 }
 
 // ── CSV EXPORT ────────────────────────────────────────────────────────────────
