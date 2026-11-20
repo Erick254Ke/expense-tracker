@@ -2689,6 +2689,13 @@ function importBackup(e) {
         if (!confirm('This will replace ALL your current data with the backup. Proceed?')) {
            e.target.value = ''; return;
         }
+
+        // ── Clear all app keys FIRST to free localStorage space ──
+        try {
+          [TX_KEY, RAW_KEY, CATS_KEY, RULES_KEY, BUDGETS_KEY, SCHEMA_VERSION_KEY,
+           'ke_settings', 'ke_tabs', 'ke_filters'].forEach(k => localStorage.removeItem(k));
+        } catch(ignored) {}
+
         transactions = data.transactions || [];
         rawSnippets = data.rawSnippets || {};
         CATS = data.CATS || [];
@@ -2698,8 +2705,13 @@ function importBackup(e) {
         if (data.tabOrder) tabOrder = sanitizeTabOrder(data.tabOrder);
         if (data.filterOrder) safeStore('ke_filters', data.filterOrder);
         
-        save(); saveRawSnippets(); saveCats(); saveRules(); safeStore(BUDGETS_KEY, budgets);
-        if(data.tabOrder) safeStore('ke_tabs', tabOrder);
+        try {
+          save(); saveRawSnippets(); saveCats(); saveRules(); safeStore(BUDGETS_KEY, budgets);
+          if(data.tabOrder) safeStore('ke_tabs', tabOrder);
+        } catch(storeErr) {
+          showError('Backup is too large to fit in browser storage (' + (JSON.stringify(data).length / 1024 / 1024).toFixed(1) + ' MB). Try clearing old data or using a different browser.');
+          return;
+        }
         
         migrateSchema();
         rebuildCatMap(); renderAll();
@@ -2708,7 +2720,7 @@ function importBackup(e) {
         showError('Invalid backup file format.');
       }
     } catch(err) {
-      showError('Error reading backup file.');
+      showError('Error reading backup file: ' + (err.message || err));
     }
   };
   reader.readAsText(file);
