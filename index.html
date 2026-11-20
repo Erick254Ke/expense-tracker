@@ -872,26 +872,52 @@ function showStorageWarning(show, message) {
 }
 
 function checkStorageQuota() {
-  try {
-    let total = 0;
-    for (let i = 0; i < localStorage.length; i++) {
-      const k = localStorage.key(i);
-      const v = localStorage.getItem(k);
-      total += (k.length + (v ? v.length : 0));
-    }
-    
-    const limit = 5 * 1024 * 1024; // 5MB limit
-    const threshold = 0.8 * limit; // 80% threshold (4MB)
-    
-    if (total >= threshold) {
-      const percentUsed = Math.round((total / limit) * 100);
-      showStorageWarning(true, `Storage space is running low (${percentUsed}% used). Consider exporting a backup and clearing old transactions.`);
-    } else {
-      showStorageWarning(false);
-    }
-  } catch (e) {
-    console.warn('Error checking storage quota', e);
-  }
+  // With IndexedDB for large data, localStorage quota is rarely an issue
+  showStorageWarning(false);
+}
+
+// ── IndexedDB STORAGE (handles large data without memory issues) ──────────────
+const IDB_NAME = 'obsidian_expense_tracker';
+const IDB_VERSION = 1;
+const IDB_STORE = 'app_data';
+let _idbInstance = null;
+
+function idbOpen() {
+  if (_idbInstance) return Promise.resolve(_idbInstance);
+  return new Promise((resolve, reject) => {
+    const req = indexedDB.open(IDB_NAME, IDB_VERSION);
+    req.onupgradeneeded = () => req.result.createObjectStore(IDB_STORE);
+    req.onsuccess = () => { _idbInstance = req.result; resolve(req.result); };
+    req.onerror = () => reject(req.error);
+  });
+}
+
+function idbGet(key, fallback) {
+  return idbOpen().then(db => new Promise(resolve => {
+    const tx = db.transaction(IDB_STORE, 'readonly');
+    const req = tx.objectStore(IDB_STORE).get(key);
+    req.onsuccess = () => resolve(req.result !== undefined ? req.result : fallback);
+    req.onerror = () => resolve(fallback);
+  })).catch(() => fallback);
+}
+
+function idbSet(key, val) {
+  return idbOpen().then(db => new Promise((resolve, reject) => {
+    const tx = db.transaction(IDB_STORE, 'readwrite');
+    tx.objectStore(IDB_STORE).put(val, key);
+    tx.oncomplete = resolve;
+    tx.onerror = () => reject(tx.error);
+  }));
+}
+
+function idbDeleteKeys(keys) {
+  return idbOpen().then(db => new Promise(resolve => {
+    const tx = db.transaction(IDB_STORE, 'readwrite');
+    const store = tx.objectStore(IDB_STORE);
+    keys.forEach(k => store.delete(k));
+    tx.oncomplete = resolve;
+    tx.onerror = resolve;
+  })).catch(() => {});
 }
 
 // ── SETTINGS ──────────────────────────────────────────────────────────────────
@@ -1033,11 +1059,8 @@ let draggingState = null;
 
 // safeLoad / safeStore defined at the top of the script block
 
-transactions=safeLoad(TX_KEY,[]);
-rawSnippets=safeLoad(RAW_KEY,{});
-
 function saveRawSnippets() {
-  safeStore(RAW_KEY, rawSnippets);
+  idbSet(RAW_KEY, rawSnippets).catch(e => console.warn('IDB save rawSnippets error', e));
 }
 
 function getRawSMS(t) {
@@ -1077,47 +1100,6 @@ function migrateSchema() {
   }
 }
 
-// Run schema migration on load
-migrateSchema();
-
-// Check storage quota on load
-checkStorageQuota();
-
-// Auto-cleanup mistakenly parsed balance inquiries from local storage history
-let txChanged = false;
-const initialLen = transactions.length;
-transactions = transactions.filter(t => !/account balance was/i.test(getRawSMS(t) || t.description || ''));
-if (transactions.length < initialLen) txChanged = true;
-
-// Retro-actively extract proper names for old generic transactions
-transactions.forEach(t => {
-  const b = getRawSMS(t);
-  if (t.manual || !b) return;
-  if (/^Payment$|^Money Sent$|^Received$|^Paybill$/i.test(t.description)) {
-    let newDesc = null;
-    if(/you have received|received Ksh/i.test(b)){
-      const m=b.match(/from\s+(.*?)(?:\s+(?:\+?254|0)\d{8,}|\s+on\b|\.)/i);
-      if(m) newDesc=m[1].trim();
-    }else if(/paid to/i.test(b)){
-      const m=b.match(/paid to\s+(.*?)(?:\s+for account\b|\s+for\b|\s+via\b|\s+on\b|\s*-|\.)/i);
-      if(m) newDesc=m[1].trim();
-    }else if(/(?:sent to|give)\s+/i.test(b)){
-      const m=b.match(/(?:sent to|give)\s+(.*?)(?:\s+(?:\+?254|0)\d{8,}|\s+on\b|\.)/i);
-      if(m) newDesc=m[1].trim();
-    }else{
-      const m=b.match(/to\s+(.*?)(?:\s+for account\b|\s+for\b|\s+via\b|\s+on\b|\s*-|\.)/i);
-      if(m) newDesc=m[1].trim();
-    }
-    if (newDesc && newDesc !== t.description && newDesc.length > 0) {
-      t.description = newDesc;
-      txChanged = true;
-    }
-  }
-});
-if (txChanged) save();
-nameRules=safeLoad(RULES_KEY,{});
-budgets=safeLoad(BUDGETS_KEY,{});
-
 // Migrate old flat budgets format to month-keyed format
 function migrateFlatBudgets(flat){
   if(!flat||typeof flat!=='object')return {};
@@ -1130,8 +1112,85 @@ function migrateFlatBudgets(flat){
   const mk=now.getFullYear()+'-'+(now.getMonth()+1).toString().padStart(2,'0');
   return {[mk]:flat};
 }
-budgets=migrateFlatBudgets(budgets);
-safeStore(BUDGETS_KEY,budgets);
+
+// ── ASYNC INIT (loads large data from IndexedDB) ─────────────────────────────
+async function initAppData() {
+  // Try IndexedDB first; fall back to localStorage for migration
+  let idbTx = await idbGet(TX_KEY, null);
+  if (idbTx !== null) {
+    transactions = idbTx;
+  } else {
+    // Migration: move from localStorage → IndexedDB
+    transactions = safeLoad(TX_KEY, []);
+    if (transactions.length) {
+      await idbSet(TX_KEY, transactions);
+      try { localStorage.removeItem(TX_KEY); } catch(e) {}
+    }
+  }
+
+  let idbRaw = await idbGet(RAW_KEY, null);
+  if (idbRaw !== null) {
+    rawSnippets = idbRaw;
+  } else {
+    rawSnippets = safeLoad(RAW_KEY, {});
+    if (Object.keys(rawSnippets).length) {
+      await idbSet(RAW_KEY, rawSnippets);
+      try { localStorage.removeItem(RAW_KEY); } catch(e) {}
+    }
+  }
+
+  // Run schema migration
+  migrateSchema();
+
+  // Auto-cleanup mistakenly parsed balance inquiries
+  let txChanged = false;
+  const initialLen = transactions.length;
+  transactions = transactions.filter(t => !/account balance was/i.test(getRawSMS(t) || t.description || ''));
+  if (transactions.length < initialLen) txChanged = true;
+
+  // Retro-actively extract proper names for old generic transactions
+  transactions.forEach(t => {
+    const b = getRawSMS(t);
+    if (t.manual || !b) return;
+    if (/^Payment$|^Money Sent$|^Received$|^Paybill$/i.test(t.description)) {
+      let newDesc = null;
+      if(/you have received|received Ksh/i.test(b)){
+        const m=b.match(/from\s+(.*?)(?:\s+(?:\+?254|0)\d{8,}|\s+on\b|\.)/i);
+        if(m) newDesc=m[1].trim();
+      }else if(/paid to/i.test(b)){
+        const m=b.match(/paid to\s+(.*?)(?:\s+for account\b|\s+for\b|\s+via\b|\s+on\b|\s*-|\.)/i);
+        if(m) newDesc=m[1].trim();
+      }else if(/(?:sent to|give)\s+/i.test(b)){
+        const m=b.match(/(?:sent to|give)\s+(.*?)(?:\s+(?:\+?254|0)\d{8,}|\s+on\b|\.)/i);
+        if(m) newDesc=m[1].trim();
+      }else{
+        const m=b.match(/to\s+(.*?)(?:\s+for account\b|\s+for\b|\s+via\b|\s+on\b|\s*-|\.)/i);
+        if(m) newDesc=m[1].trim();
+      }
+      if (newDesc && newDesc !== t.description && newDesc.length > 0) {
+        t.description = newDesc;
+        txChanged = true;
+      }
+    }
+  });
+  if (txChanged) save();
+
+  nameRules=safeLoad(RULES_KEY,{});
+  budgets=safeLoad(BUDGETS_KEY,{});
+  budgets=migrateFlatBudgets(budgets);
+  safeStore(BUDGETS_KEY,budgets);
+
+  // Now render
+  loadCats();
+  rebuildCatMap();
+  populateManualCategorySelect();
+  renderAll();
+  initDraggableLists();
+  applySettings();
+}
+
+// Start async init
+initAppData().catch(e => console.error('Init error:', e));
 
 function getBudgetMonthKey(date){
   return date.getFullYear()+'-'+(date.getMonth()+1).toString().padStart(2,'0');
@@ -1153,7 +1212,7 @@ function getBudgetForMonth(cat,monthKey){
 
 function save(){
   trendsCache = { key: null, data: null };
-  safeStore(TX_KEY,transactions);
+  idbSet(TX_KEY, transactions).catch(e => console.warn('IDB save transactions error', e));
 }
 function saveRules(){safeStore(RULES_KEY,nameRules);}
 
@@ -2682,19 +2741,25 @@ function importBackup(e) {
   const file = e.target.files[0];
   if (!file) return;
   const reader = new FileReader();
-  reader.onload = function(evt) {
+  reader.onload = async function(evt) {
     try {
       const data = JSON.parse(evt.target.result);
+      // Free the raw string from memory immediately
+      evt.target.result = null;
+
       if (data && data.transactions) {
         if (!confirm('This will replace ALL your current data with the backup. Proceed?')) {
            e.target.value = ''; return;
         }
 
-        // ── Clear all app keys FIRST to free localStorage space ──
+        // Clear localStorage app keys
         try {
-          [TX_KEY, RAW_KEY, CATS_KEY, RULES_KEY, BUDGETS_KEY, SCHEMA_VERSION_KEY,
+          [CATS_KEY, RULES_KEY, BUDGETS_KEY, SCHEMA_VERSION_KEY,
            'ke_settings', 'ke_tabs', 'ke_filters'].forEach(k => localStorage.removeItem(k));
         } catch(ignored) {}
+
+        // Clear IndexedDB large-data keys
+        await idbDeleteKeys([TX_KEY, RAW_KEY]);
 
         transactions = data.transactions || [];
         rawSnippets = data.rawSnippets || {};
@@ -2706,10 +2771,14 @@ function importBackup(e) {
         if (data.filterOrder) safeStore('ke_filters', data.filterOrder);
         
         try {
-          save(); saveRawSnippets(); saveCats(); saveRules(); safeStore(BUDGETS_KEY, budgets);
+          // Write large data to IndexedDB (not localStorage)
+          await idbSet(TX_KEY, transactions);
+          await idbSet(RAW_KEY, rawSnippets);
+          // Write small data to localStorage
+          saveCats(); saveRules(); safeStore(BUDGETS_KEY, budgets);
           if(data.tabOrder) safeStore('ke_tabs', tabOrder);
         } catch(storeErr) {
-          showError('Backup is too large to fit in browser storage (' + (JSON.stringify(data).length / 1024 / 1024).toFixed(1) + ' MB). Try clearing old data or using a different browser.');
+          showError('Error saving restored data: ' + (storeErr.message || storeErr));
           return;
         }
         
@@ -3172,13 +3241,8 @@ if ('serviceWorker' in navigator && window.location.protocol !== 'file:') {
   });
 }
 
-loadCats();
-rebuildCatMap();
-populateManualCategorySelect();
-renderAll();
-initDraggableLists();
+// App data init is handled by initAppData() above (async, IndexedDB-backed)
 applySettings();
-checkStorageQuota();
 // escHtml defined at the top of the file
 
 // Floating back-to-top handler
