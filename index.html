@@ -1185,6 +1185,18 @@ async function initAppData() {
       }
     }
   });
+
+  // Standardize existing transaction dates to DD/MM/YYYY
+  transactions.forEach(t => {
+    if (t.date) {
+      const formatted = formatDateDDMMYYYY(t.date);
+      if (formatted && formatted !== t.date) {
+        t.date = formatted;
+        txChanged = true;
+      }
+    }
+  });
+
   if (txChanged) save();
 
   nameRules=safeLoad(RULES_KEY,{});
@@ -1270,13 +1282,68 @@ function escHtml(s){return s?String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;'
 function escAttr(s){return s?String(s).replace(/&/g,'&amp;').replace(/"/g,'&quot;').replace(/'/g,'&#039;').replace(/</g,'&lt;').replace(/>/g,'&gt;'):'';}
 function escJs(s){return s?JSON.stringify(String(s)).slice(1,-1):'';}
 
+function formatDateDDMMYYYY(val) {
+  if (!val) return '';
+  if (val instanceof Date && !isNaN(val.getTime())) {
+    const d = String(val.getDate()).padStart(2, '0');
+    const m = String(val.getMonth() + 1).padStart(2, '0');
+    const y = val.getFullYear();
+    return `${d}/${m}/${y}`;
+  }
+  const str = String(val).trim();
+  if (!str) return '';
+
+  // 1. ISO format: YYYY-MM-DD or YYYY/MM/DD
+  let match = str.match(/^(\d{4})[-\/\.](\d{1,2})[-\/\.](\d{1,2})/);
+  if (match) {
+    const y = parseInt(match[1]);
+    const p1 = parseInt(match[2]);
+    const p2 = parseInt(match[3]);
+    let d, m;
+    if (p1 > 12 && p2 <= 12) {
+      d = p1; m = p2;
+    } else {
+      m = p1; d = p2;
+    }
+    return `${String(d).padStart(2, '0')}/${String(m).padStart(2, '0')}/${y}`;
+  }
+
+  // 2. Separated by slash, dash, or dot: e.g. 14/11/2026, 11/14/2026, 14/11/26, 5/4/26
+  match = str.match(/^(\d{1,2})[-\/\.](\d{1,2})[-\/\.](\d{2,4})/);
+  if (match) {
+    const p1 = parseInt(match[1]);
+    const p2 = parseInt(match[2]);
+    let y = parseInt(match[3]);
+    if (y < 100) y += 2000;
+
+    let d, m;
+    // If second number is > 12 and first is <= 12, then second number cannot be a month.
+    // It is the day, and first is month (MM/DD/YYYY).
+    if (p2 > 12 && p1 <= 12) {
+      d = p2;
+      m = p1;
+    } else {
+      // Standard DD/MM/YYYY (first is day, second is month)
+      d = p1;
+      m = p2;
+    }
+    return `${String(d).padStart(2, '0')}/${String(m).padStart(2, '0')}/${y}`;
+  }
+
+  return str;
+}
+
 function parseDate(str){
   if(!str)return null;
-  const p=str.split('/');
-  if(p.length<3)return null;
-  let y=parseInt(p[2]);
-  if(y<100)y+=2000;
-  return new Date(y,parseInt(p[1])-1,parseInt(p[0]));
+  const norm = formatDateDDMMYYYY(str);
+  if(!norm)return null;
+  const p = norm.split('/');
+  if(p.length < 3) return null;
+  const d = parseInt(p[0]);
+  const m = parseInt(p[1]) - 1;
+  const y = parseInt(p[2]);
+  if(isNaN(d) || isNaN(m) || isNaN(y)) return null;
+  return new Date(y, m, d);
 }
 function parseISODate(str){
   if(!str)return null;
@@ -1320,11 +1387,7 @@ function filterByPeriod(txs){
 
 // ── PARSER ────────────────────────────────────────────────────────────────────
 function normDate(str){
-  if(!str)return'';
-  if(/\d{1,2}\/\d{1,2}\/\d{2,4}/.test(str))return str;
-  const m=str.match(/(\d{1,2})-(\d{1,2})-(\d{4})/);
-  if(m)return m[1]+'/'+m[2]+'/'+m[3];
-  return str;
+  return formatDateDDMMYYYY(str);
 }
 
 function extractMpesaAmount(b){
@@ -1563,7 +1626,7 @@ function addManual(){
     return;
   }
 
-  const date=d+'/'+mo+'/'+y;
+  const date=d.padStart(2,'0')+'/'+mo.padStart(2,'0')+'/'+y;
 
   const fullDesc = desc + (note ? ' (' + note + ')' : '');
   const isDup = transactions.some(t =>
@@ -2767,7 +2830,10 @@ async function processBackupData(data) {
   // Clear IndexedDB large-data keys
   await idbDeleteKeys([TX_KEY, RAW_KEY]);
 
-  transactions = data.transactions || [];
+  transactions = (data.transactions || []).map(t => {
+    if (t && t.date) t.date = formatDateDDMMYYYY(t.date);
+    return t;
+  });
   rawSnippets = data.rawSnippets || {};
   CATS = data.CATS || [];
   if (!CATS.find(c=>c.name==='Uncategorised')) CATS.push({name:'Uncategorised',color:'#92400e',bg:'#fef3c7',bar:'#f59e0b'});
@@ -2850,7 +2916,7 @@ function exportCSV(){
   const rows=[['Date','Time','Description','Type','Amount (Ksh)','Category','Source','Tx Cost (Ksh)','Ref']];
   transactions.forEach(t=>{
     rows.push([
-      formatCol(t.date),
+      formatCol(formatDateDDMMYYYY(t.date)),
       formatCol(t.time),
       formatCol(t.description),
       formatCol(t.type),
